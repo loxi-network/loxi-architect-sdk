@@ -205,7 +205,7 @@ dependencies = [
 [[package]]
 name = "loxi-core"
 version = "1.0.0"
-source = "git+https://github.com/loxi-network/loxi-core.git?rev=9313bd761f96da1b609326ef77dedbc1bc24bbb5#9313bd761f96da1b609326ef77dedbc1bc24bbb5"
+source = "git+https://github.com/loxi-network/loxi-core.git?rev=438486424682d558ef21d7c5b81b175b64a5f6d4#438486424682d558ef21d7c5b81b175b64a5f6d4"
 dependencies = [
  "sha2",
 ]
@@ -213,7 +213,7 @@ dependencies = [
 [[package]]
 name = "loxi-orchestrator"
 version = "1.0.0"
-source = "git+https://github.com/loxi-network/loxi-orchestrator.git?rev=8229b6ebf03c16cf772a9a118bfb1441cda19c6f#8229b6ebf03c16cf772a9a118bfb1441cda19c6f"
+source = "git+https://github.com/loxi-network/loxi-orchestrator.git?rev=2657c1ef866b0c2fa072f37a2bd9d14a7ab954fc#2657c1ef866b0c2fa072f37a2bd9d14a7ab954fc"
 dependencies = [
  "ed25519-dalek",
  "fs2",
