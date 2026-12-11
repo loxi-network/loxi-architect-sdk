@@ -2,96 +2,91 @@ use crate::{Error, Result};
 use loxi_core::*;
 use sha2::{Digest as _, Sha256};
 
-/// This implementation buffers bytes, not streaming; choose a lower
-/// deployment limit as appropriate. Core's reference limit is much larger.
+/// SDK buffering limit, not a new wire limit or a physical quota.
 pub const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 
-/// A bounded opaque-byte provider. Its implementer is trusted infrastructure;
-/// it must enforce max_bytes before allocating/reading, use the exact lease
-/// and reference, honor the exclusive UTC deadline at the effect boundary,
-/// and never publish staged bytes or return an execution ACK.
-pub trait DataProvider {
-    fn read(
-        &mut self,
-        correlation: &LeaseCorrelation,
-        payload: &PayloadRef,
-        max_bytes: usize,
-        deadline_ms: u64,
-    ) -> Result<Vec<u8>>;
-    /// Stage only. Implementer must be idempotent by ticket/lease/ref, enforce
-    /// storage bounds and retain bytes privately until a separate authorized
-    /// publication process. There is deliberately no publish API here.
-    fn stage(
-        &mut self,
-        correlation: &LeaseCorrelation,
-        ticket: TicketId,
-        payload: &PayloadRef,
-        bytes: &[u8],
-        deadline_ms: u64,
-    ) -> Result<()>;
-}
-/// Untrusted request fields; none of these values conveys authority by itself.
+/// Exact original signed assignment and selected target. All values are
+/// untrusted as authority, including the optional original role14 wrapper.
 pub struct DataRequest<'a> {
     pub task: &'a TaskRequest,
     pub owner: &'a SignedOwnerGrant,
     pub admission: &'a SignedAdmission,
     pub hold: &'a Hold,
-    pub ticket: &'a SignedDataTicket,
+    pub confirm_request: &'a SignedControl,
+    pub confirmation: &'a SignedControl,
+    pub intent: &'a DispatchIntent,
+    pub start: &'a SignedControl,
+    pub barrier: Option<&'a SignedControl>,
+    pub target: &'a DataTarget,
 }
-/// Supplied only inside the trusted host's serialized live authorization
-/// boundary. Never construct from a worker claim or previously returned hold.
-pub struct LiveDataView<'a> {
-    pub policy: &'a DomainPolicy,
-    pub hold: &'a Hold,
-    pub authenticated_peer: &'a LeaseCorrelation,
-    pub now_ms: u64,
-    pub confirmed_through_ms: u64,
-    pub revocation: RevocationFreshness,
-}
-/// Mandatory host integration; no permissive implementation. Before invoking
-/// the operation, authenticate the real peer, all three signatures and exact
-/// issuer/key/scope/audience; check live owner/session, membership, policy,
-/// current revocation, report, epoch, connection, inventory and exact active
-/// hold/fence (not a cached copy), and StageWrite descriptor authorization,
-/// cumulative quota and ticket idempotency. Serialize the whole operation
-/// with cancellation/revocation/settlement and revalidate at the data effect
-/// boundary; no stale or caller-supplied timestamps, no cached permit.
-/// If any source is missing or ambiguous, do NOT invoke the operation.
-/// An error after possible staging MUST be Uncertain. No automatic retry.
-/// These obligations require a real host; Core.bind alone is not auth.
-pub trait LiveDataGate {
-    fn with_access<T>(
-        &mut self,
-        request: &DataRequest<'_>,
-        audience: ServiceId,
-        direction: DataAccess,
-        operation: impl FnOnce(LiveDataView<'_>) -> Result<T>,
-    ) -> Result<T>;
-}
-/// Explicitly unavailable until a trusted live hold/data authorization API is
-/// implemented. The approved Grid does not expose that API. No provider call.
-pub struct UnavailableDataGate;
-impl LiveDataGate for UnavailableDataGate {
-    fn with_access<T>(
-        &mut self,
-        _: &DataRequest<'_>,
-        _: ServiceId,
-        _: DataAccess,
-        _: impl FnOnce(LiveDataView<'_>) -> Result<T>,
-    ) -> Result<T> {
-        Err(Error::Unsupported)
+impl DataRequest<'_> {
+    fn original(&self) -> StartRecords<'_> {
+        StartRecords {
+            hold: self.hold,
+            admission: &self.admission.body,
+            task: self.task,
+            confirm_request: self.confirm_request,
+            confirmation: self.confirmation,
+            intent: self.intent,
+            start_command: self.start,
+        }
+    }
+    fn historical(&self, issued_ms: u64) -> Result<()> {
+        self.admission.validate()?;
+        self.owner.validate()?;
+        self.original().bind()?;
+        self.intent.bind_grant(&self.admission.body, self.owner)?;
+        self.target.validate()?;
+        if let Some(barrier) = self.barrier {
+            ExecutionBarrier::bind_signed(barrier, &self.original(), issued_ms)?;
+        }
+        Ok(())
     }
 }
-/// Local data-plane API, not a network server. Fixed exact audience and
-/// bounded byte size; no URL/path/bearer, legacy ticket or open discovery.
-pub struct DataPlane<G, P> {
+
+/// Mandatory trusted adapter to the actual serialized Grid/Node data gate.
+/// Each method is the complete effect operation, not a separate permit
+/// check. The approved Grid's issue_local_ticket/read_local/stage_local/
+/// publish_local require EffectAuthority, exact EffectRecords and privileged
+/// EffectAccess::mediate. The integrator must bind every original wrapper,
+/// signed phase, target and actual peer to that boundary. Its provider must
+/// enforce bounded entry, current authorization, independent Node custody,
+/// one-shot first effect, cumulative quotas, replay, continuity, both
+/// clocks and private staging; publication requires its own ResultCommit.
+/// No callback exposing a bare view, boolean, reusable permit, provider
+/// bypass or default implementation. Missing real authority => deny.
+/// All post-effect uncertainty must be reported as Uncertain, never retried.
+pub trait LiveDataGate {
+    fn issue(
+        &mut self,
+        request: &DataRequest<'_>,
+        candidate: &SignedDataTicket,
+    ) -> Result<SignedDataTicket>;
+    /// Respect max_bytes before allocating or disclosing bytes.
+    fn read(
+        &mut self,
+        request: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>>;
+    fn stage(
+        &mut self,
+        request: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+        bytes: &[u8],
+    ) -> Result<()>;
+    fn publish(&mut self, request: &DataRequest<'_>, commit: &SignedResultCommit) -> Result<()>;
+}
+
+/// Bounded local SDK facade. It never calls a provider outside the actual
+/// privileged operation, nor accepts a caller-supplied phase/time as proof.
+pub struct DataPlane<G> {
     audience: ServiceId,
     max_bytes: usize,
     gate: G,
-    provider: P,
 }
-impl<G: LiveDataGate, P: DataProvider> DataPlane<G, P> {
-    pub fn new(audience: ServiceId, max_bytes: usize, gate: G, provider: P) -> Result<Self> {
+impl<G: LiveDataGate> DataPlane<G> {
+    pub fn new(audience: ServiceId, max_bytes: usize, gate: G) -> Result<Self> {
         if audience.0 == [0; 16] || max_bytes == 0 || max_bytes > MAX_BUFFERED_BYTES {
             return Err(Error::Limit);
         }
@@ -99,60 +94,70 @@ impl<G: LiveDataGate, P: DataProvider> DataPlane<G, P> {
             audience,
             max_bytes,
             gate,
-            provider,
         })
     }
-    fn envelope(
-        request: &DataRequest<'_>,
-        audience: ServiceId,
-        direction: DataAccess,
-        max_bytes: usize,
-    ) -> Result<()> {
-        request.task.validate()?;
-        request.owner.validate()?;
-        request.admission.validate()?;
-        request.hold.validate()?;
-        request.ticket.validate()?;
-        let t = &request.ticket.body;
-        if t.context.audience != Audience::DataPlane
-            || t.context.audience_id != audience
-            || t.context.purpose != Purpose::DataAccess
-            || t.access != direction
-        {
-            return Err(Error::Unauthorized);
-        }
-        if t.payload.bytes as u128 > max_bytes as u128 {
+    fn bound_ref(&self, payload: &PayloadRef) -> Result<()> {
+        payload.validate()?;
+        if payload.bytes > self.max_bytes as u64 {
             return Err(Error::Limit);
         }
         Ok(())
     }
-    fn live(request: &DataRequest<'_>, view: LiveDataView<'_>) -> Result<LeaseCorrelation> {
-        let t = &request.ticket.body;
-        let deadline = view
-            .revocation
-            .deadline(view.confirmed_through_ms, view.now_ms)?;
-        // Every data effect requires the actual current hold, not the
-        // snapshot returned at admission. Core checks direction-specific refs.
-        if view.hold != request.hold
-            || LeaseCorrelation::from_hold(view.hold)? != *view.authenticated_peer
-            || t.context.validity.expires_ms > deadline
-            || t.context.validity.expires_ms > request.admission.body.dispatch_deadline_ms
-            || view.now_ms >= request.admission.body.dispatch_deadline_ms
+    fn ticket(
+        &self,
+        request: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+        direction: DataAccess,
+    ) -> Result<()> {
+        ticket.validate()?;
+        let t = &ticket.body;
+        request.historical(t.context.validity.issued_ms)?;
+        self.bound_ref(&t.payload)?;
+        let expected_purpose = match direction {
+            DataAccess::Read => Purpose::DataAccess,
+            DataAccess::StageWrite => Purpose::StageWrite,
+            DataAccess::PublishResult => return Err(Error::Unauthorized),
+        };
+        if t.context.audience != Audience::DataPlane
+            || t.context.audience_id != self.audience
+            || t.context.purpose != expected_purpose
+            || t.access != direction
+            || request.target.service != self.audience
+            || request.target.access != direction
+            || request.target.schema != t.payload.schema
+            || request.target.schema_digest != t.payload.schema_digest
+            || t.target != digest(request.target)?
+            || t.correlation != LeaseCorrelation::from_hold(request.hold)?
+            || t.confirmation_digest != request.intent.confirmation_digest
+            || t.intent_digest != digest(request.intent)?
+            || t.start_evidence_digest != request.barrier.map(digest).transpose()?
+            || t.max_execution_ms != request.admission.body.duration.max_execution_ms
         {
-            return Err(Error::Unauthorized);
+            return Err(Error::Correlation);
         }
-        t.bind(
-            &request.admission.body,
-            request.task,
-            &request.owner.body,
-            view.hold,
-            view.policy,
-            view.now_ms,
-        )?;
-        Ok(view.authenticated_peer.clone())
+        if direction == DataAccess::Read
+            && !request.task.requirement.inputs.0.contains(&t.payload)
+            && request.task.requirement.parameters.as_ref() != Some(&t.payload)
+        {
+            return Err(Error::Correlation);
+        }
+        // No universal Dd on Active: original/phase/current bounds are
+        // checked by the real Grid gate via Core DataTicketInputs and the
+        // unique Node authority. Historical wrapper presence is not proof
+        // of first effect. PreBarrier/FirstEffect cannot stage by Core shape.
+        if t.phase != DataPhase::Active
+            && t.context.validity.expires_ms
+                > request
+                    .intent
+                    .dispatch_deadline_ms
+                    .min(request.start.message.context.validity.expires_ms)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
-    fn content(payload: &PayloadRef, bytes: &[u8], max_bytes: usize) -> Result<()> {
-        if bytes.len() > max_bytes || bytes.len() as u128 != payload.bytes as u128 {
+    fn content(&self, payload: &PayloadRef, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > self.max_bytes || bytes.len() as u64 != payload.bytes {
             return Err(Error::Limit);
         }
         if Digest(Sha256::digest(bytes).into()) != payload.content {
@@ -160,45 +165,66 @@ impl<G: LiveDataGate, P: DataProvider> DataPlane<G, P> {
         }
         Ok(())
     }
-    pub fn read(&mut self, request: &DataRequest<'_>) -> Result<Vec<u8>> {
-        Self::envelope(request, self.audience, DataAccess::Read, self.max_bytes)?;
-        let p = &mut self.provider;
-        let max = self.max_bytes;
-        self.gate
-            .with_access(request, self.audience, DataAccess::Read, |v| {
-                let correlation = Self::live(request, v)?;
-                let payload = &request.ticket.body.payload;
-                let bytes = p.read(
-                    &correlation,
-                    payload,
-                    max,
-                    request.ticket.body.context.validity.expires_ms,
-                )?;
-                Self::content(payload, &bytes, max)?;
-                Ok(bytes)
-            })
+    /// Candidate comes from independent issuer; Grid mediates exact issuance.
+    pub fn issue(
+        &mut self,
+        request: &DataRequest<'_>,
+        candidate: &SignedDataTicket,
+    ) -> Result<SignedDataTicket> {
+        self.ticket(request, candidate, candidate.body.access)?;
+        let accepted = self.gate.issue(request, candidate)?;
+        if accepted != *candidate {
+            return Err(Error::Uncertain);
+        }
+        Ok(accepted)
     }
-    pub fn stage(&mut self, request: &DataRequest<'_>, bytes: &[u8]) -> Result<()> {
-        Self::envelope(
-            request,
-            self.audience,
-            DataAccess::StageWrite,
-            self.max_bytes,
-        )?;
-        let payload = &request.ticket.body.payload;
-        Self::content(payload, bytes, self.max_bytes)?;
-        let p = &mut self.provider;
-        self.gate
-            .with_access(request, self.audience, DataAccess::StageWrite, |v| {
-                let correlation = Self::live(request, v)?;
-                p.stage(
-                    &correlation,
-                    request.ticket.body.ticket,
-                    payload,
-                    bytes,
-                    request.ticket.body.context.validity.expires_ms,
-                )
-                .map_err(|_| Error::Uncertain)
-            })
+    pub fn read(
+        &mut self,
+        request: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+    ) -> Result<Vec<u8>> {
+        self.ticket(request, ticket, DataAccess::Read)?;
+        let bytes = self.gate.read(request, ticket, self.max_bytes)?;
+        self.content(&ticket.body.payload, &bytes)?;
+        Ok(bytes)
+    }
+    pub fn stage(
+        &mut self,
+        request: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.ticket(request, ticket, DataAccess::StageWrite)?;
+        self.content(&ticket.body.payload, bytes)?;
+        self.gate.stage(request, ticket, bytes)
+    }
+    /// Separate authorization and effect. A staged object or terminal
+    /// digest alone cannot authorize publication or release of a hold.
+    pub fn publish(
+        &mut self,
+        request: &DataRequest<'_>,
+        commit: &SignedResultCommit,
+    ) -> Result<()> {
+        commit.validate()?;
+        let c = &commit.body;
+        request.historical(c.context.validity.issued_ms)?;
+        self.bound_ref(&c.payload)?;
+        if c.context.purpose != Purpose::ResultPublication
+            || c.context.audience != Audience::DataPlane
+            || c.context.audience_id != self.audience
+            || request.target.service != self.audience
+            || request.target.access != DataAccess::PublishResult
+            || request.task.requirement.result_target.as_ref() != Some(request.target)
+            || c.target != digest(request.target)?
+            || c.correlation != LeaseCorrelation::from_hold(request.hold)?
+            || c.confirmation_digest != request.intent.confirmation_digest
+            || c.intent_digest != digest(request.intent)?
+            || Some(c.start_evidence_digest) != request.barrier.map(digest).transpose()?
+            || c.payload.schema != request.target.schema
+            || c.payload.schema_digest != request.target.schema_digest
+        {
+            return Err(Error::Correlation);
+        }
+        self.gate.publish(request, commit)
     }
 }
