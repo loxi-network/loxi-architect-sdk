@@ -199,6 +199,8 @@ dependencies = [
  "getrandom",
  "loxi-core",
  "loxi-orchestrator",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

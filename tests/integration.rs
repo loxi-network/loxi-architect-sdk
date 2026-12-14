@@ -14,6 +14,8 @@ use std::{
         Arc,
     },
 };
+#[path = "consumption_cases/mod.rs"]
+mod consumption_tests;
 #[allow(dead_code)]
 mod support;
 use support::{
@@ -969,12 +971,25 @@ impl Harness {
         data_local: bool,
         short: bool,
     ) -> Self {
+        Self::build(cap, alternative, cross_domain, data_local, short, false)
+    }
+    fn build(
+        cap: Option<u64>,
+        alternative: bool,
+        cross_domain: bool,
+        data_local: bool,
+        short: bool,
+        registered: bool,
+    ) -> Self {
         let temp = Temp::new();
         let custody = Arc::new(support::Custody {
             dir: temp.custody(),
             mode: AtomicU8::new(0),
         });
         let mut a = fixture_for_duration("domain-a", "execute", 8, 3, 27, cap);
+        if registered {
+            consumption_tests::bind_definitions(&mut a, false);
+        }
         a.task.requirement.inputs.0[0] = payload(&a, false, INPUT);
         let mut result_target = a.stage_target.clone();
         result_target.access = DataAccess::PublishResult;
@@ -989,7 +1004,13 @@ impl Harness {
             a.authorization.provision_digest = digest(&a.provision).unwrap();
         }
         let mut r = support::registry(&a, custody.clone());
-        let b = cross_domain.then(|| fixture_for_duration("domain-b", "execute", 8, 3, 28, cap));
+        let b = cross_domain.then(|| {
+            let mut b = fixture_for_duration("domain-b", "execute", 8, 3, 28, cap);
+            if registered {
+                consumption_tests::bind_definitions(&mut b, true);
+            }
+            b
+        });
         if let Some(b) = &b {
             let rb = support::registry(b, custody.clone());
             r.policies.extend(rb.policies);
@@ -1020,7 +1041,10 @@ impl Harness {
         }
         let mut fixtures = vec![a.clone()];
         if alternative {
-            let other = fixture_for_duration("domain-a", "execute", 9, 4, 28, cap);
+            let mut other = fixture_for_duration("domain-a", "execute", 9, 4, 28, cap);
+            if registered {
+                consumption_tests::bind_definitions(&mut other, false);
+            }
             let ro = support::registry(&other, custody.clone());
             r.workers.extend(ro.workers);
             r.control_keys.extend(ro.control_keys);
