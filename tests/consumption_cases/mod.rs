@@ -176,6 +176,8 @@ struct State {
     extra_profiles: bool,
     retired: bool,
     deny_data: bool,
+    deny_result: bool,
+    deny_status_after_read: Option<usize>,
     duplicate: bool,
     bad_definition: bool,
     scope_change: bool,
@@ -285,7 +287,7 @@ impl ConsumerAuthority for Host {
         route: &ConsumerRoute,
         r: &DomainRegistry,
         id: &OwnerIdentity,
-        _: ConsumerPurpose,
+        purpose: ConsumerPurpose,
     ) -> Result<ConsumerAccess> {
         let now = self.inner.local.clock.0.get();
         let current = self.authenticate(c)?;
@@ -300,6 +302,13 @@ impl ConsumerAuthority for Host {
             return Err(Error::Unauthorized);
         }
         let s = self.state.borrow();
+        if (purpose == ConsumerPurpose::Result && s.deny_result)
+            || (purpose == ConsumerPurpose::Status
+                && s.deny_status_after_read
+                    .is_some_and(|n| self.inner.local.counts.read.get() >= n))
+        {
+            return Err(Error::Unauthorized);
+        }
         Ok(ConsumerAccess {
             registry_digest: d(74),
             consent_digest: s.consent.unwrap_or(d(75)),
@@ -751,6 +760,7 @@ fn lost_ack_original_session_historical_cancel_distinct() {
     let st = restored.status(c, &p.task).unwrap().unwrap();
     assert_eq!(st.entry.state, TaskState::Pending);
     assert!(st.correlation.is_some());
+    assert!(st.settlement.is_none());
     assert_eq!(h.local.bytes(), before);
     let mut wrong = p.task.clone();
     wrong.requirement.inputs.0[0].content = d(99);
@@ -904,6 +914,176 @@ fn historical_publication_requires_exact_durable_evidence_and_retired_profile() 
     assert_eq!(missing.settlement.unwrap().receipt, receipt);
     assert_eq!(h.local.bytes(), before);
     assert_eq!(h.local.counts.dispatch.get(), 1);
+}
+
+// This generic consumer compiles without a PublicationAuthority bound.
+fn status_only<H: ConsumerAuthority, T: SettlementTransport>(
+    session: &mut ConsumerSession<H, T>,
+    credential: &H::Credential,
+    task: &TaskRequest,
+) -> Result<Option<HistoricalStatus>> {
+    session.status(credential, task)
+}
+
+#[test]
+fn historical_settlement_status_without_result_permission() {
+    for terminal in [TerminalState::Completed, TerminalState::Failed] {
+        let h = Harness::build(Some(2000), false, false, false, false, true);
+        let host = Host::new(&h, &h.a);
+        host.state.borrow_mut().deny_result = true;
+        let c = &h.a.task.key.domain;
+        let mut a = host.session();
+        let handle = operation_handle(&mut a, c);
+        let p = a.prepare(c, prepare_args(&h.a, handle, 1)).unwrap();
+        // Authenticated Grid absence is distinct from missing request history.
+        let absent = h.local.bytes();
+        assert_eq!(status_only(&mut a, c, &p.task).unwrap(), None);
+        let mut unknown = p.task.clone();
+        unknown.key.request = RequestId([99; 16]);
+        assert_eq!(status_only(&mut a, c, &unknown), Err(Error::Unavailable));
+        assert_eq!(h.local.bytes(), absent);
+
+        let offer = a.offers(c, p.handle).unwrap()[0].handle;
+        let corr = dispatched(a.submit(c, p.handle, offer).unwrap());
+        let pending = status_only(&mut a, c, &p.task).unwrap().unwrap();
+        assert_eq!(pending.correlation.as_ref(), Some(&corr));
+        assert!(pending.settlement.is_none());
+        let barrier = h.local.record_barrier(true);
+        let capture = h.local.capture();
+        let intent = capture.history.intent.as_ref().unwrap();
+        let has_result_digest = terminal == TerminalState::Completed;
+        let ack = control(
+            ControlBody::TerminalAck(TerminalAck {
+                correlation: corr.clone(),
+                confirmation_digest: intent.confirmation_digest,
+                intent_digest: digest(intent).unwrap(),
+                start_evidence_digest: Some(digest(&barrier).unwrap()),
+                terminal,
+                evidence: EvidenceKind::OriginalProcessStopped,
+                evidence_digest: d(82),
+                result: has_result_digest.then(|| sha(OUTPUT)),
+                stopped_custody_rev: intent.confirmed_custody_rev + 2,
+                stopped_ms: NOW,
+            }),
+            corr.placement.host,
+            NOW,
+            NOW + 200,
+        );
+        let receipt = h
+            .local
+            .g
+            .borrow_mut()
+            .settle(ReleaseProof::Ack(ack), None)
+            .unwrap();
+        let original_receipt = terminal_receipt(&receipt);
+        host.state.borrow_mut().retired = true;
+        // Missing registration history does not invalidate an independently
+        // authorized settlement. Read after the original receipt time.
+        host.state
+            .borrow_mut()
+            .history
+            .get_mut(&p.task.key.request)
+            .unwrap()
+            .registration = None;
+        advance(&h.local.clock, NOW + 1);
+        drop(a);
+        let mut restored = host.session();
+        let before = h.local.bytes();
+        let counts = &h.local.counts;
+        let effects = (
+            counts.sign.get(),
+            counts.propose.get(),
+            counts.admit.get(),
+            counts.confirm.get(),
+            counts.dispatch.get(),
+            counts.cancel.get(),
+            counts.settle.get(),
+            counts.recovery_read.get(),
+        );
+        let reads = counts.read.get();
+        let status = status_only(&mut restored, c, &p.task).unwrap().unwrap();
+        assert_eq!(counts.read.get(), reads + 1);
+        assert_eq!(status.correlation.as_ref(), Some(&corr));
+        assert_eq!(
+            status.entry.state,
+            if has_result_digest {
+                TaskState::Completed
+            } else {
+                TaskState::Failed
+            }
+        );
+        assert_eq!(
+            status.settlement,
+            Some(HistoricalSettlement {
+                evidence: original_receipt.evidence,
+                settled_ms: original_receipt.settled_ms,
+                has_result_digest,
+            })
+        );
+        assert_eq!(
+            original_receipt.evidence,
+            EvidenceKind::OriginalProcessStopped
+        );
+        assert_eq!(original_receipt.settled_ms, NOW);
+        // The independent Result scope is actually denied; no storage call.
+        assert!(matches!(
+            restored.result(c, &p.task, &corr),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(host.state.borrow().reads, 0);
+
+        // A contradictory receipt cannot produce a projected settlement.
+        h.local.fault.set(Fault::WrongReceipt);
+        assert!(status_only(&mut restored, c, &p.task).is_err());
+        h.local.fault.set(Fault::MissingOwnerReceipt);
+        assert_eq!(
+            status_only(&mut restored, c, &p.task),
+            Err(Error::Uncertain)
+        );
+        h.local.fault.set(Fault::None);
+        // Revoke Status consent at the read boundary, after the atomic read
+        // but before the final ConsumerSession authorization.
+        host.state.borrow_mut().deny_status_after_read = Some(counts.read.get() + 1);
+        assert_eq!(
+            status_only(&mut restored, c, &p.task),
+            Err(Error::Unauthorized)
+        );
+        host.state.borrow_mut().deny_status_after_read = None;
+        assert_eq!(h.local.bytes(), before);
+        assert_eq!(
+            (
+                counts.sign.get(),
+                counts.propose.get(),
+                counts.admit.get(),
+                counts.confirm.get(),
+                counts.dispatch.get(),
+                counts.cancel.get(),
+                counts.settle.get(),
+                counts.recovery_read.get()
+            ),
+            effects
+        );
+
+        // A registered but different logical session cannot read the original.
+        h.renew_registry(NOW + 2, |r| {
+            r.owners.push(grid::OwnerSession {
+                owner: p.task.key.owner.clone(),
+                session: d(20),
+                expires_ms: NOW + 10000,
+            })
+        });
+        let before = h.local.bytes();
+        host.state.borrow_mut().session = Some(d(20));
+        let mut foreign = host.session();
+        let reads = counts.read.get();
+        assert_eq!(
+            status_only(&mut foreign, c, &p.task),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(counts.read.get(), reads);
+        assert_eq!(host.state.borrow().reads, 0);
+        assert_eq!(h.local.bytes(), before);
+    }
 }
 #[test]
 fn projection_strict_json_and_bounded_disjoint_union() {

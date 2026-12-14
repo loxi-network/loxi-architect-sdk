@@ -124,6 +124,7 @@ enum Fault {
     DispatchLost,
     DispatchFailed,
     WrongReceipt,
+    MissingOwnerReceipt,
     RecoveryReadDenied,
     RecoveryReadUnavailable,
     RecoveryReadWrongCorrelation,
@@ -696,17 +697,20 @@ impl SettlementTransport for LocalGrid {
         Ok(result.map(|r| OwnerReadback {
             entry: r.entry,
             correlation: r.correlation,
-            settlement: r.settlement.map(|mut s| {
-                if self.fault.get() == Fault::WrongReceipt {
-                    if let ControlBody::SettlementReceipt(b) = &mut s.receipt.message.body {
-                        b.correlation.fence += 1;
+            settlement: r
+                .settlement
+                .filter(|_| self.fault.get() != Fault::MissingOwnerReceipt)
+                .map(|mut s| {
+                    if self.fault.get() == Fault::WrongReceipt {
+                        if let ControlBody::SettlementReceipt(b) = &mut s.receipt.message.body {
+                            b.correlation.fence += 1;
+                        }
                     }
-                }
-                SettlementEvidence {
-                    proof: s.proof,
-                    receipt: s.receipt,
-                }
-            }),
+                    SettlementEvidence {
+                        proof: s.proof,
+                        receipt: s.receipt,
+                    }
+                }),
         }))
     }
 }
