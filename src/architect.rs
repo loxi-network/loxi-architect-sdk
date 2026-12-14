@@ -2,6 +2,10 @@ use crate::{Error, Result};
 use loxi_core::*;
 use std::collections::BTreeSet;
 
+#[path = "consumption.rs"]
+mod consumption;
+pub use consumption::*;
+
 pub const MAX_PROFILES: usize = 1024;
 pub const MAX_MISSION_TASKS: usize = 64;
 
@@ -505,6 +509,16 @@ impl<H: DomainAuthority, T: GridTransport> Architect<H, T> {
         task: &TaskRequest,
         offer: &Offer,
     ) -> Result<Submission> {
+        self.submit_checked(credential, task, offer, |_| Ok(()))
+    }
+    fn submit_checked(
+        &mut self,
+        credential: &H::Credential,
+        task: &TaskRequest,
+        offer: &Offer,
+        mut check: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Submission> {
+        check(self)?;
         let (_, identity, g) = self.grant(credential, task, false)?;
         let entry = self.transport.entry(task, &g)?;
         let (v, _) = self.refresh_grant(credential, &identity, task, &g, false)?;
@@ -518,10 +532,12 @@ impl<H: DomainAuthority, T: GridTransport> Architect<H, T> {
         let (v, _) = self.refresh_grant(credential, &identity, task, &g, true)?;
         Self::check_offer(&v, task, offer)?;
         v.context(&context, Purpose::Admission, Audience::Grid, v.grid)?;
+        check(self)?;
         let a = self.transport.propose(task, &g, context.clone(), offer)?;
         let (current, current_identity) =
             self.refresh_grant(credential, &identity, task, &g, true)?;
         Self::check_proposal(&current, &current_identity, task, &g, &context, offer, &a)?;
+        check(self)?;
         let signed = self.host.sign_admission(credential, task, &g, offer, &a)?;
         signed.validate()?;
         if signed.body != a {
@@ -530,6 +546,7 @@ impl<H: DomainAuthority, T: GridTransport> Architect<H, T> {
         let (current, current_identity) =
             self.refresh_grant(credential, &identity, task, &g, true)?;
         Self::check_proposal(&current, &current_identity, task, &g, &context, offer, &a)?;
+        check(self)?;
         let hold = match self.transport.admit(task, &g, &signed) {
             Ok(AdmissionOutcome::Pending(h)) => h,
             Ok(o) => return Self::nonheld(o),
@@ -551,6 +568,9 @@ impl<H: DomainAuthority, T: GridTransport> Architect<H, T> {
         if live.is_err() {
             return Ok(Submission::Uncertain(Some(correlation)));
         }
+        if check(self).is_err() {
+            return Ok(Submission::Uncertain(Some(correlation)));
+        }
         // NeverConfirmed is positive historical evidence, not permission to
         // release G; settlement still needs the exact authorized proof.
         if !matches!(
@@ -567,15 +587,32 @@ impl<H: DomainAuthority, T: GridTransport> Architect<H, T> {
         if live.is_err() {
             return Ok(Submission::Uncertain(Some(correlation)));
         }
+        if check(self).is_err() {
+            return Ok(Submission::Uncertain(Some(correlation)));
+        }
         match self.transport.dispatch_once(task, &g) {
-            Ok(()) => Ok(Submission::Dispatched(correlation)),
+            Ok(()) if check(self).is_ok() => Ok(Submission::Dispatched(correlation)),
+            Ok(()) => Ok(Submission::Uncertain(Some(correlation))),
             Err(_) => Ok(Submission::Uncertain(Some(correlation))),
         }
     }
     /// Cancel is an authenticated request, NOT evidence of stop or settlement.
     pub fn cancel(&mut self, credential: &H::Credential, task: &TaskRequest) -> Result<()> {
+        self.cancel_checked(credential, task, |_| Ok(()))
+    }
+    fn cancel_checked(
+        &mut self,
+        credential: &H::Credential,
+        task: &TaskRequest,
+        mut check: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let (_, _, g) = self.grant(credential, task, false)?;
-        self.transport.cancel(task, &g)
+        check(self)?;
+        let result = self.transport.cancel(task, &g);
+        if check(self).is_err() {
+            return Err(Error::Uncertain);
+        }
+        result
     }
     pub fn mission_status(
         &mut self,
@@ -606,59 +643,102 @@ impl<H: DomainAuthority, T: GridTransport> Architect<H, T> {
     where
         T: SettlementTransport,
     {
+        let r = self
+            .owner_readback(credential, task, Some(expected))?
+            .ok_or(Error::Uncertain)?;
+        Ok(r.settlement.map(|s| {
+            let result_digest = match &s.proof.signed().message.body {
+                ControlBody::TerminalAck(a) => a.result,
+                _ => None,
+            };
+            SettlementView {
+                receipt: s.receipt,
+                result_digest,
+            }
+        }))
+    }
+
+    /// Single authenticated read/validation path, including lost admission ACK
+    /// where the original correlation is obtained atomically from Grid.
+    fn owner_readback(
+        &mut self,
+        credential: &H::Credential,
+        task: &TaskRequest,
+        expected: Option<&LeaseCorrelation>,
+    ) -> Result<Option<OwnerReadback>>
+    where
+        T: SettlementTransport,
+    {
         let (_, id, g) = self.grant(credential, task, false)?;
-        expected.validate()?;
-        if expected.key != task.key
-            || expected.semantic_digest != task.semantic_digest()?
-            || expected.placement.grid != self.grid
-            || expected.placement.authority_epoch != self.authority_epoch
-        {
-            return Err(Error::Correlation);
+        let grid = self.grid;
+        let authority_epoch = self.authority_epoch;
+        let check = |c: &LeaseCorrelation| -> Result<()> {
+            c.validate()?;
+            if c.key != task.key
+                || c.semantic_digest != task.semantic_digest()?
+                || c.profile != task.requirement.profile
+                || c.placement.grid != grid
+                || c.placement.authority_epoch != authority_epoch
+            {
+                return Err(Error::Correlation);
+            }
+            Ok(())
+        };
+        if let Some(expected) = expected {
+            check(expected)?;
         }
         let read = self.transport.read_owner(task, &g)?;
         self.refresh_grant(credential, &id, task, &g, false)?;
-        let r = read.ok_or(Error::Uncertain)?;
+        let Some(r) = read else {
+            return if expected.is_some() {
+                Err(Error::Uncertain)
+            } else {
+                Ok(None)
+            };
+        };
         Self::check_entry(task, &r.entry)?;
-        if r.correlation.as_ref() != Some(expected) || r.entry.lease != Some(expected.lease_key()) {
+        if expected.is_some_and(|c| r.correlation.as_ref() != Some(c))
+            || r.entry.lease != r.correlation.as_ref().map(LeaseCorrelation::lease_key)
+        {
             return Err(Error::Correlation);
         }
-        let Some(s) = r.settlement else {
-            if matches!(
-                r.entry.state,
-                TaskState::Completed
-                    | TaskState::Partial
-                    | TaskState::Failed
-                    | TaskState::Cancelled
-            ) {
+        if let Some(c) = &r.correlation {
+            check(c)?;
+        }
+        let Some(s) = &r.settlement else {
+            if r.correlation.is_some()
+                && matches!(
+                    r.entry.state,
+                    TaskState::Completed
+                        | TaskState::Partial
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                )
+            {
                 return Err(Error::Uncertain);
             }
-            return Ok(None);
+            return Ok(Some(r));
         };
+        let expected = r.correlation.as_ref().ok_or(Error::Correlation)?;
         let receipt = checked_receipt(&s.receipt, &s.proof)?;
         if s.proof.correlation()? != expected {
             return Err(Error::Correlation);
         }
-        let (state, result_digest) = match &s.proof.signed().message.body {
-            ControlBody::TerminalAck(a) => (
-                match a.terminal {
-                    TerminalState::Completed => TaskState::Completed,
-                    TerminalState::Partial => TaskState::Partial,
-                    TerminalState::Failed => TaskState::Failed,
-                    TerminalState::Cancelled => TaskState::Cancelled,
-                },
-                a.result,
-            ),
-            ControlBody::Reconciliation(_) => (TaskState::Unknown, None),
-            ControlBody::NoDispatchProof(_) => (TaskState::Cancelled, None),
+        let state = match &s.proof.signed().message.body {
+            ControlBody::TerminalAck(a) => match a.terminal {
+                TerminalState::Completed => TaskState::Completed,
+                TerminalState::Partial => TaskState::Partial,
+                TerminalState::Failed => TaskState::Failed,
+                TerminalState::Cancelled => TaskState::Cancelled,
+            },
+            ControlBody::Reconciliation(_) => TaskState::Unknown,
+            ControlBody::NoDispatchProof(_) => TaskState::Cancelled,
             _ => return Err(Error::Correlation),
         };
         if r.entry.state != state || receipt.correlation != *expected {
             return Err(Error::Correlation);
         }
-        Ok(Some(SettlementView {
-            receipt: s.receipt,
-            result_digest,
-        }))
+        Ok(Some(r))
     }
 }
 /// Trusted channel to Grid's privileged, authenticated read_owner boundary.

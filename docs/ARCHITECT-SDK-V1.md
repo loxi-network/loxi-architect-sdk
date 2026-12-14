@@ -1,4 +1,4 @@
-# LOXI-37 / LOXI-75 — Architect SDK
+# LOXI-37 / LOXI-75 / LOXI-62 — Architect SDK
 
 Biblioteca Rust agnóstica a dominio. El nombre histórico del archivo no define
 una variante del protocolo: se usa únicamente el contrato Core aprobado.
@@ -6,8 +6,9 @@ Core Git rev `438486424682d558ef21d7c5b81b175b64a5f6d4` (tree
 `15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f`); Orchestrator Git rev
 `2657c1ef866b0c2fa072f37a2bd9d14a7ab954fc` (tree
 `f831ac5697799e535519943a9d324408287cce38`) **sólo dev-dependency**.
-Cargo.lock fija las revisiones; no nuevas dependencias, codec, wire, bridge
-legacy ni servicio. La lógica de un dominio (IA u otro), selección de modelo,
+Cargo.lock fija las revisiones; serde/serde_json y getrandom se usan directamente
+en las mismas versiones ya fijadas para JSON estricto y handles aleatorios.
+No nuevo codec wire, bridge legacy ni servicio. La lógica de un dominio (IA u otro), selección de modelo,
 planificación, cobro y ejecución física no forman parte del SDK.
 
 ## 1. Autoridad y selección
@@ -80,8 +81,9 @@ revocación y custodia son obligatorios. La vista SDK no duplica esos gates.
 
 ## 2. Estado, cancelación, settlement y recovery
 
-`status` obtiene JournalEntry exacto con autoridad owner fresca; no requiere
-que perfil ni ventana histórica sigan vigentes. `cancel` solicita cancelación
+`status` obtiene JournalEntry exacto con autoridad owner y sesión lógica Grid
+original frescas; no requiere que perfil ni ventana histórica sigan vigentes.
+`cancel` permite autoridad owner fresca de una sesión actual autorizada y solicita cancelación
 autorizada y nunca prueba parada/liberación. `Mission` agrupa 1..64 tareas de
 owner/dominio idénticos, sin duplicados ni efectos implícitos; errores de
 consulta no equivalen a ausencia.
@@ -159,9 +161,101 @@ y el result_target exacto del requirement, payload y staged custody reales;
 sólo Active bajo gate y autorización actual, no un permiso por stage previo.
 No libera hold ni identifica automáticamente result digest con hash de bytes.
 
-## 4. Reproducción offline y cobertura
+## 4. Consumo genérico LOXI-62
 
-Rust 1.88, aarch64-apple-darwin. Desde raíz del worktree y con la caché ya
+`ConsumerSession` compone un Architect existente y una route exacta por dominio,
+Architect service, Grid/epoch y audiencia. El integrador compone varias
+sesiones explícitamente; el SDK no elige dominio, proveedor, operación ni oferta.
+`ConsumerAuthority` amplía la misma frontera privilegiada de DomainAuthority;
+sin implementaciones por defecto. Cada callback autentica su propósito exacto,
+registro, identidad y consentimiento. `ConsumerAccess` contiene digest del
+registro exacto y digest estable del scope/consentimiento común a los handles
+de catálogo/prepare/offers/submit; cada propósito se autoriza por separado.
+La fuente debe garantizar revisión/generación y muestras UTC/mono no regresivas,
+incluida continuidad entre reinicios. La sesión local no sustituye ese control.
+
+`operations(First(filter))` consume únicamente registros autorizados y
+verificados de la vista DomainRegistry; AND exacto, domains vacío no autoriza
+ninguno. Un registro liga ProfileIdentity/Manifest, definiciones exactas y
+proyección opcional. Cada página <=16 entradas, snapshot <=1024, 128 handles
+activos y 1 MiB de definiciones/proyecciones por página. Orden técnico estable,
+sin ranking; Next sólo permite el offset original; handles aleatorios no
+transferibles y descartados al reinicio. Expiraciones exclusivas UTC/mono,
+sin reanclar límites al consultar. Cambios de registro, política o scope
+invalidan handles. Availability siempre Unknown; sólo discovery de un TaskRequest
+puede ofrecer candidatos exactos de Grid.
+
+Para recorrer un snapshot grande, conservar explícitamente sólo los handles
+de operación que aún se quieran usar y llamar
+`discard_operations(credential, &[Handle])` con los restantes antes de Next.
+El lote de 1..128 handles distintos se autoriza con el scope actual de
+catálogo, misma sesión y vigencia UTC/mono; se valida entero antes de quitar
+ninguno. Un handle ausente, ajeno, expirado o de otro tipo deniega el lote sin
+revelar cuál. No se descartan snapshots/cursors/prepared/offers ni se toca el
+estado de tareas. El límite de 128 es simultáneo: si no hay espacio, Next
+devuelve Limit sin avanzar el cursor. Tras descarte explícito se puede usar
+el mismo cursor vigente; una página exitosa consume exactamente ese cursor.
+La emisión de página es atómica, contabiliza la plaza del cursor consumido
+y no publica handles parciales ante error. Los handles retenidos permanecen
+válidos bajo el scope original; no se reciclan slots como tokens, no se
+recatalogan filas ni se renueva el snapshot para avanzar.
+
+Definiciones: 1..65536 bytes UTF-8 exactos sin BOM/NUL/CR y con LF final,
+SHA-256 de los bytes íntegros. El registro autentica los codecs/validadores;
+SDK no interpreta la definición como código. Cada schema de Manifest.inputs
+requiere al menos un ref del mismo dominio y definición; parámetros presentes
+si y sólo si Manifest.parameters. La proyección JSON opcional <=32 KiB usa
+serde_json RawValue y detección de claves duplicadas antes de validar el
+subconjunto cerrado: object properties/required/additionalProperties:false,
+array items/maxItems<=32, string maxLength<=8192, integer min/max en rango
+exacto JS, boolean/null, enum escalar y oneOf disjunto. Límite de 8 niveles
+y 256 nodos de esquema/Fields, 64 propiedades/enum, 16 ramas y descripción
+<=512 unidades UTF-16. Enteros decimales canónicos; sin coerción, URL/$ref,
+defaults ni extensiones. La proyección no reemplaza el codec del dominio.
+
+`prepare` valida estructura antes de llamar al puerto `prepare_data_once`.
+Éste debe persistir el intento exacto y comprobar propiedad/bytes/consentimiento
+de refs y materialización única de Fields, sin entrega al módulo. Una ref
+cross-domain se rechaza; conversión real previa exige autorización de origen
+y destino, nueva ref de destino, sin relabel. Sin autoridad o storage se deniega.
+El SDK delega en Architect.prepare y preserva original TaskRequest, route,
+sesión lógica original y registro/manifest/profile/definiciones auténticos
+en el registro de petición existente antes de submit. `offers` usa discover;
+`submit` selecciona un handle ligado a la tarea exacta, persiste intento
+original mediante begin_submit y usa el mismo flujo de Architect, revalidando
+scope y clocks en cada borde. No segundo ledger ni nueva admisión por pérdida
+de ACK. Begin_submit debe denegar posibles mutaciones previas durables.
+
+Consulta histórica por TaskRequest y route originales, sin handles ni perfil
+vivo. Nuevo proceso/login sólo puede leer cuando la autoridad real reautentica
+misma sesión lógica Grid original aún autorizada; no se reusa credencial ni se
+renueva sesión automáticamente. Distinta sesión lógica no autoriza lectura,
+pero puede solicitar cancelación explícita del original con consentimiento
+actual. Status usa el read_owner atómico común para recuperar correlación tras
+ACK perdido; no prueba stop/release. Begin_cancel persiste el intento explícito
+en el registro de control existente antes de delegar al SDK. Cancel es petición, no cese; nunca repetir
+una petición incierta. Si faltan fuentes reales, Unavailable/Unauthorized/
+Uncertain, sin nueva delegación. No se exige renovación periódica para continuar
+ejecución ya autorizada.
+
+`result` obtiene settlement auténtico mediante el mismo helper y sólo verifica
+publicación con `PublicationAuthority::read_published` de LOXI52. El puerto
+debe acreditar, bajo autorización histórica independiente, firma original,
+consumo durable exitoso del commit y publicación efectiva en target original;
+la evidencia está ligada a replay key, digest wrapper, target, ref íntegra y
+correlación y UTC autenticado de publicación original, con las preimágenes
+originales autenticadas. SDK comprueba
+profile/manifest/placement, original grant/admission/hold/role5/6/7/14,
+ACK/receipt, commit y target, Manifest.output.permits, ACK.result=ref.content
+y bytes/hash/longitud. No llama publish ni bind(now) como permiso histórico.
+Límite local de lectura <=16 MiB, acotado también por manifest; sin streaming.
+Sin prueba positiva o preimágenes exactas, publication=None y error separado
+de settlement válido. Nunca se presenta un commit o ACK aislado como prueba
+de publicación. No adapter real de LOXI52 incluido, ni prueba de ejecución física.
+
+## 5. Reproducción offline y cobertura
+
+Rust 1.88, aarch64-apple-darwin. Desde raíz del checkout principal y con la caché ya
 verificada por prime (si falta algo, detenerse; sin red):
 
 ```sh
@@ -169,13 +263,14 @@ B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
 export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
 export CARGO_HOME="$PWD/../loxi-orchestrator-contract/target/c2-contract/cargo-home"
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
-export CARGO_TARGET_DIR="$PWD/target/architect-duration-grid7"
+export CARGO_TARGET_DIR="$PWD/target/loxi62"
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 cargo tree --offline --locked -i loxi-core
 cargo tree --offline --locked -d
 cargo fmt --all -- --check
 cargo check --offline --locked --all-targets
-cargo test --offline --locked --all-targets
-cargo test --offline --locked --doc
+cargo test --offline --locked --all-targets -- --test-threads=1
+cargo test --offline --locked --doc -- --test-threads=1
 cargo doc --offline --locked --no-deps
 git diff --check
 ```
@@ -192,6 +287,14 @@ git diff --check
 | Receipt perdido tras commit, owner revocado, readback exacto sin mutación, scope denegado/ausente o historial contradictorio | lost_recovery_receipt_reads_original_without_new_authority_or_settlement |
 | Data phases, no bypass, cuotas, replay, resultado separado | data_plane_scope_direction_freshness_digest_and_no_live_grid_bypass; corrupt_data_is_not_disclosed_or_replayed |
 | Active tras Dd y 24 h, cap Some/None, revocación/expiry | active_data_after_start_window_and_long_runtime_optional_cap |
+| LOXI62 dominios, campos, inputs, selección | generic_two_domains_fields_inputs_scope_and_exact_offer |
+| LOXI62 paginación, registro y mono | catalogue_paging_duplicate_definition_and_frozen_clock |
+| LOXI62 descarte explícito, scope, conservación y no efecto | explicit_discard_public_paging_scope_and_retained_handles; discard_operation_does_not_affect_prepared_offer_or_execution |
+| LOXI62 capacidad simultánea 128, snapshot 1024 (unitario del paginador privado), emisión atómica | frozen_snapshot_1024_with_explicit_discard_and_atomic_page |
+| LOXI62 vencimiento de handle hijo y fence de callback sin admisión | exact_child_expiry_and_callback_fence_no_admission |
+| LOXI62 recuperación original, cancel independiente | lost_ack_original_session_historical_cancel_distinct |
+| LOXI62 prueba de publicación y perfil retirado | historical_publication_requires_exact_durable_evidence_and_retired_profile |
+| LOXI62 JSON estricto y unión | projection_strict_json_and_bounded_disjoint_union |
 
 Tests usan Grid real y firmas Ed25519 reales con claves sintéticas.
 `tests/support/mod.rs` parte de fixture sintética de Grid PR7
