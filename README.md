@@ -15,3 +15,7 @@ The [contract and offline integration matrix](docs/ARCHITECT-SDK-V1.md)
 describe the current implementation. Core is pinned to the approved Git commit;
 Grid is a dev-only integration dependency. No production transport, Node
 authority, recovery custody or data provider is included.
+
+Development and QA use the exact Rust 1.100.1 toolchain pinned in
+`rust-toolchain.toml`. Install it explicitly without changing the global
+default; use the existing Cargo cache with locked, offline resolution.
