@@ -232,7 +232,15 @@ misma sesión lógica Grid original aún autorizada; no se reusa credencial ni s
 renueva sesión automáticamente. Distinta sesión lógica no autoriza lectura,
 pero puede solicitar cancelación explícita del original con consentimiento
 actual. Status usa el read_owner atómico común para recuperar correlación tras
-ACK perdido; no prueba stop/release. Begin_cancel persiste el intento explícito
+ACK perdido; el estado por sí solo no prueba stop/release. Bajo el mismo
+ConsumerPurpose::Status y autorización fresca antes y después de la lectura,
+HistoricalStatus.settlement proyecta únicamente evidence y settled_ms del
+receipt original validado, y has_result_digest indica si el TerminalAck
+original contiene un digest. None no implica cese/liberación; evidencia ausente
+o contradictoria conserva los errores del helper. No exige PublicationAuthority
+ni permiso Result, no lee storage ni revela receipt/proof/digest/ref/bytes
+adicionales. El flag no es prueba de publicación ni autorización de contenido.
+Begin_cancel persiste el intento explícito
 en el registro de control existente antes de delegar al SDK. Cancel es petición, no cese; nunca repetir
 una petición incierta. Si faltan fuentes reales, Unavailable/Unauthorized/
 Uncertain, sin nueva delegación. No se exige renovación periódica para continuar
@@ -293,6 +301,7 @@ git diff --check
 | LOXI62 capacidad simultánea 128, snapshot 1024 (unitario del paginador privado), emisión atómica | frozen_snapshot_1024_with_explicit_discard_and_atomic_page |
 | LOXI62 vencimiento de handle hijo y fence de callback sin admisión | exact_child_expiry_and_callback_fence_no_admission |
 | LOXI62 recuperación original, cancel independiente | lost_ack_original_session_historical_cancel_distinct |
+| LOXI62 settlement histórico mínimo sin permiso Result, ausencia, recibo contradictorio y revocación | historical_settlement_status_without_result_permission |
 | LOXI62 prueba de publicación y perfil retirado | historical_publication_requires_exact_durable_evidence_and_retired_profile |
 | LOXI62 JSON estricto y unión | projection_strict_json_and_bounded_disjoint_union |
 

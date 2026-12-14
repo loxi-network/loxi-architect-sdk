@@ -1357,6 +1357,19 @@ fn validate_prepare(args: &PrepareArgs, op: &RegisteredOperation, a: &Access) ->
 pub struct HistoricalStatus {
     pub entry: JournalEntry,
     pub correlation: Option<LeaseCorrelation>,
+    /// Present only for the original authenticated, validated settlement.
+    /// Absence does not establish stop or release.
+    pub settlement: Option<HistoricalSettlement>,
+}
+/// Minimal settlement projection under the existing historical Status scope.
+/// No receipt, proof, digest, result reference or content is disclosed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoricalSettlement {
+    pub evidence: EvidenceKind,
+    pub settled_ms: u64,
+    /// The original TerminalAck contains a result digest. This does not
+    /// establish publication, content validity or permission to read it.
+    pub has_result_digest: bool,
 }
 /// Authenticated durable publication attestation supplied by the original
 /// storage boundary. The SDK does not manufacture or verify storage's
@@ -1426,10 +1439,35 @@ impl<H: ConsumerAuthority, T: SettlementTransport> ConsumerSession<H, T> {
         {
             return Err(Error::Unauthorized);
         }
-        Ok(result.map(|r| HistoricalStatus {
-            entry: r.entry,
-            correlation: r.correlation,
-        }))
+        result
+            .map(|r| {
+                // owner_readback already authenticated and checked the exact
+                // proof/receipt and their correlation with the original entry.
+                // Project only after the fresh Status authorization above.
+                let settlement = r
+                    .settlement
+                    .map(|s| {
+                        let ControlBody::SettlementReceipt(receipt) = &s.receipt.message.body
+                        else {
+                            return Err(Error::Correlation);
+                        };
+                        Ok(HistoricalSettlement {
+                            evidence: receipt.evidence,
+                            settled_ms: receipt.settled_ms,
+                            has_result_digest: matches!(
+                                &s.proof.signed().message.body,
+                                ControlBody::TerminalAck(ack) if ack.result.is_some()
+                            ),
+                        })
+                    })
+                    .transpose()?;
+                Ok(HistoricalStatus {
+                    entry: r.entry,
+                    correlation: r.correlation,
+                    settlement,
+                })
+            })
+            .transpose()
     }
 }
 impl<H: PublicationAuthority, T: SettlementTransport> ConsumerSession<H, T> {
