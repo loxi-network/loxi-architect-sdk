@@ -2,10 +2,10 @@
 
 Biblioteca Rust agnóstica a dominio. El nombre histórico del archivo no define
 una variante del protocolo: se usa únicamente el contrato Core aprobado.
-Core Git rev `438486424682d558ef21d7c5b81b175b64a5f6d4` (tree
-`15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f`); Orchestrator Git rev
-`2657c1ef866b0c2fa072f37a2bd9d14a7ab954fc` (tree
-`f831ac5697799e535519943a9d324408287cce38`) **sólo dev-dependency**.
+Core Git rev `2a3c70f922e6e23b1352fc591cf28d41969c605f` (tree
+`149b3088908c91c746115c21d6c8be3bf450462c`); Orchestrator Git rev
+`00f00bfe0cbb725fec0e3dab828e91db81671eb6` (tree
+`1be11dabc7e1195e84e15ec8ae3b32977af19fef`) **sólo dev-dependency**.
 Cargo.lock fija las revisiones; serde/serde_json y getrandom se usan directamente
 en las mismas versiones ya fijadas para JSON estricto y handles aleatorios.
 No nuevo codec wire, bridge legacy ni servicio. La lógica de un dominio (IA u otro), selección de modelo,
@@ -263,23 +263,24 @@ de publicación. No adapter real de LOXI52 incluido, ni prueba de ejecución fí
 
 ## 5. Reproducción offline y cobertura
 
-Rust 1.88, aarch64-apple-darwin. Desde raíz del checkout principal y con la caché ya
+Rust 1.100.1 exacto, fijado en `rust-toolchain.toml`, ya instalado sin cambiar
+el default global. Desde raíz del checkout principal y con la caché ya
 verificada por prime (si falta algo, detenerse; sin red):
 
 ```sh
-B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
-export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
+rustup run 1.100.1 rustc --version
+rustup run 1.100.1 cargo --version
 export CARGO_HOME="$PWD/../loxi-orchestrator-contract/target/c2-contract/cargo-home"
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
 export CARGO_TARGET_DIR="$PWD/target/loxi62"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-cargo tree --offline --locked -i loxi-core
-cargo tree --offline --locked -d
-cargo fmt --all -- --check
-cargo check --offline --locked --all-targets
-cargo test --offline --locked --all-targets -- --test-threads=1
-cargo test --offline --locked --doc -- --test-threads=1
-cargo doc --offline --locked --no-deps
+rustup run 1.100.1 cargo tree --offline --locked -i loxi-core
+rustup run 1.100.1 cargo tree --offline --locked -d
+rustup run 1.100.1 cargo fmt --all -- --check
+rustup run 1.100.1 cargo check --offline --locked --all-targets
+rustup run 1.100.1 cargo test --offline --locked --all-targets -- --test-threads=1
+rustup run 1.100.1 cargo test --offline --locked --doc -- --test-threads=1
+rustup run 1.100.1 cargo doc --offline --locked --no-deps
 git diff --check
 ```
 
